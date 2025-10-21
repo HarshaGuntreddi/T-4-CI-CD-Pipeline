@@ -1,0 +1,157 @@
+name: CI-CD
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      backend_ref:
+        description: 'Backend ref (branch/tag/sha)'
+        required: false
+      web_ref:
+        description: 'Web UI ref (branch/tag/sha)'
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_BACKEND: ${{ github.repository_owner }}/tasks-api
+  IMAGE_WEB: ${{ github.repository_owner }}/tasks-web
+
+jobs:
+  checkout:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Task 2
+        uses: actions/checkout@v4
+        with:
+          repository: HarshaGuntreddi/T-2-Kubernetes
+          ref: ${{ inputs.backend_ref || 'main' }}
+          path: app-backend
+      - name: Checkout Task 3
+        uses: actions/checkout@v4
+        with:
+          repository: HarshaGuntreddi/T-3-WEB-UI-Forms
+          ref: ${{ inputs.web_ref || 'main' }}
+          path: app-web
+      - name: Upload sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: sources
+          path: |
+            app-backend
+            app-web
+
+  build_backend:
+    needs: checkout
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: HarshaGuntreddi/T-2-Kubernetes
+          path: app-backend
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Cache Maven
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('app-backend/pom.xml') }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+      - name: Build JAR
+        run: mvn -B -DskipTests package
+        working-directory: app-backend
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-jar
+          path: app-backend/target/*.jar
+
+  docker_backend:
+    needs: build_backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: HarshaGuntreddi/T-2-Kubernetes
+          path: app-backend
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: app-backend
+          push: true
+          tags: |
+            ghcr.io/${{ env.IMAGE_BACKEND }}:${{ github.sha }}
+            ghcr.io/${{ env.IMAGE_BACKEND }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  build_web:
+    needs: checkout
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: HarshaGuntreddi/T-3-WEB-UI-Forms
+          path: app-web
+      - name: Create Dockerfile
+        run: |
+          cat > app-web/Dockerfile << 'EOF'
+          FROM node:20 AS build
+          WORKDIR /app
+          COPY package*.json ./
+          RUN npm ci
+          COPY . .
+          RUN npm run build
+          FROM nginx:1.27-alpine
+          COPY --from=build /app/dist/ /usr/share/nginx/html
+          EXPOSE 80
+          EOF
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push web image
+        uses: docker/build-push-action@v6
+        with:
+          context: app-web
+          push: true
+          tags: |
+            ghcr.io/${{ env.IMAGE_WEB }}:${{ github.sha }}
+            ghcr.io/${{ env.IMAGE_WEB }}:latest
+
+  deploy:
+    needs: [docker_backend, build_web]
+    if: ${{ secrets.KUBE_CONFIG_B64 != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-kubectl@v4
+      - name: Set kubeconfig
+        run: |
+          echo "${{ secrets.KUBE_CONFIG_B64 }}" | base64 -d > $HOME/.kube/config
+      - name: Update backend image
+        run: |
+          kubectl -n kaiburr set image deployment/tasks-api app=ghcr.io/${{ env.IMAGE_BACKEND }}:${{ github.sha }} --record=true || true
+      - name: Deploy web
+        run: |
+          sed -e "s|ghcr.io/OWNER/tasks-web:latest|ghcr.io/${{ env.IMAGE_WEB }}:${{ github.sha }}|g" k8s/web.yaml | kubectl apply -f -
+      - name: Rollout status
+        run: |
+          kubectl -n kaiburr rollout status deployment/tasks-api --timeout=120s || true
+          kubectl -n kaiburr rollout status deployment/tasks-web --timeout=120s || true
